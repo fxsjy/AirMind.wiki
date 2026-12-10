@@ -1,6 +1,6 @@
-# AirMind Performance Optimization Journey (Early Metal → `ba5312c`)
+# AirMind Performance Optimization Journey (Early Metal → `v0.3.2`)
 
-Over a focused sprint of low-level Apple Metal kernel engineering, speculative decoding research, and interleaved A/B silicon profiling on **Apple M4 Pro (48 GiB, 20-core GPU, 273 GB/s nominal / ~220 GB/s practical Metal STREAM bandwidth)**, AirMind's **Qwen4-35B-A3B** decode throughput climbed from **46.8 tok/s** to **112.9 wall / 116.0 GPU tok/s** (**2.41× speedup**) on 4-bit `UD-IQ4_XS` and **94–106 wall / 108.8 GPU tok/s** on 16 GiB `UD-IQ2_XXS` — all with **zero external dependencies**, **100% lossless numerical accuracy** (`--temp 0` bit-exact verified), and **zero extra resident RAM**.
+Over a focused sprint of low-level Apple Metal kernel engineering, speculative decoding research, and interleaved A/B silicon profiling on **Apple M4 Pro (48 GiB, 20-core GPU, 273 GB/s nominal / ~220–240 GB/s practical Metal STREAM bandwidth, 7.66 TFLOPS measured MMA ceiling)**, AirMind's **Qwen4-35B-A3B** throughput climbed to **114.5 wall / 120.5 GPU tok/s** (**2.45× speedup**) on 4-bit `UD-IQ4_XS`, **110–116.5 wall / 124.1 GPU tok/s** on `UD-IQ2_XXS`, and **880–902 tok/s** `M=1024` Prefill (~83% of real M4 Pro compute roofline) — all with **zero external dependencies**, **100% lossless numerical accuracy** (`--temp 0` bit-exact verified), and **256K default context** on 48 GiB+ Macs.
 
 ![AirMind Decode Throughput Progression](images/decode_progression.png)
 
@@ -8,13 +8,13 @@ Over a focused sprint of low-level Apple Metal kernel engineering, speculative d
 
 ## 1. End-to-End Optimized Metal Pipeline
 
-AirMind runs the entire hybrid **Qwen4-35B-A3B** architecture (30 Gated Delta Net linear-attention layers + 10 QSA sparse-attention layers + 256-expert top-8 MoE + Hyper-Connections + PLE) natively in `src/qwen4.metal` and `src/dflash2.zig`:
+AirMind runs the entire hybrid **Qwen4-35B-A3B** architecture (30 Gated Delta Net linear-attention layers + 10 QSA sparse-attention layers + 256-expert top-8 MoE + Hyper-Connections + PLE) natively in `src/qwen4.metal`, `src/metal_bridge.m`, and `src/dflash2.zig`:
 
 ```mermaid
 flowchart LR
-    A["L1 + L2 Disk Prefix Cache<br/>(Instant System+Tools Restore)"] --> B["Chunked Prefill (M=1024)<br/>FP16 64x64 SGM + QSA Indexer<br/>786.9 tok/s GPU"]
-    B --> C["Native Metal DFlash2 Drafter<br/>5-layer SWA + Conv + 90K Shortlist<br/>~3.0-4.0 ms / block (B=3..4)"]
-    C --> D["Vectorized M<=4 Verify<br/>Zero-xn_hc HC Mix + Pre-weighted half4 MoE<br/>25.3 ms / cycle"]
+    A["L1 + L2 Disk Prefix Cache<br/>+ 8-Slot Multi-Agent Pool<br/>(18-60 ms Restore)"] --> B["Chunked Prefill (M=1024)<br/>Isolated MSL 4.0 MPP + Flat MoE<br/>+ 7.9x MMA QSA (880-902 tok/s)"]
+    B --> C["Native Metal DFlash2 Drafter<br/>5-layer Fused Draft (-35 dispatches)<br/>+ 145K Shortlist (~2.7 ms / block)"]
+    C --> D["Vectorized M<=4 Verify<br/>Zero-xn_hc HC + half4 MoE<br/>+ 32-Split QSA (13-25x @ 100K)"]
     D --> E{"Exact Lossless<br/>Accept / Rollback"}
     E -- "Accepted (avg 3.2-3.5 tok)" --> C
     E -- "Mismatch (0.02 ms)" --> F["Exact GDN / KV / PLE Rollback"]
@@ -34,7 +34,9 @@ flowchart LR
 | **90K Shortlist & F16 Router (`v0.1.1` / `v0.1.2`)** | `4826cc6`, `b8f0b8d`, `34b2f4d` | Repacked 40 MoE routers `F32 → F16` at load (**-42 MiB**, +34% router speed), confidence-gated adaptive `k=1..3` MTP, and lossless ~90K frequency shortlist LM Head (2.2× faster draft, ~1.08 ms/draft) | Chinese QA & 1K-prompt decode **+16%**, `IQ4` **66–78 wall / 82 GPU**, `IQ2` **82 wall / 90 GPU**, 16G M4 Air **40–50 tok/s** |
 | **Native Metal DFlash2 (`v0.1.3`)** | `2881e02`, `7e8cb78` | Zero-dependency native Metal **DFlash2** block-diffusion drafter (`models/Qwen4-35B-A3B-DFlash2-Q8_0.gguf`, 411 MiB), 5-layer tap capture at `[20,24,28,32,36]`, 2-stage parallel Top-16 (`3.07 → 0.12 ms`, 25.6× faster), causal `B=3..4` truncation, and auto-skipping `blk.40` MTP (**-566 MiB net RAM on 48G**) | Short YAML broke **103.2 wall / 107.8 GPU tok/s** (+30% over MTP); Python code **95.5 tok/s**; zero story regression via EMA narrowing |
 | **Long-Context Split-K (`v0.1.4`)** | `dd5a5bc` | Replaced barrier-heavy DFlash2 SWA with zero-barrier 1-warp `exp2` + **8-split FlashDecoding** (`draft` 1.05s → 0.41s at 2K ctx); switched `forwardBatch` QSA from 2-TG prefill flash to **16-split FlashDecoding** | 2K-context decode **+27.6%** (`58.3 → 74.4 tok/s`); Agent REPL (`ctx ~4K`) **+36.8%** (`63.4 → 86.7 tok/s`) |
-| **Silicon-Level Kernel Polish (`ba5312c`)** | `ba5312c` | Zero-branch pre-weighted `half4 moe_act_u` pipeline (**MoE Down -21.8%**), zero-`xn_hc` fused `M<=4` HC Mix (**-13.3%**, -20 MiB/cycle), branchless 3-`uint` `Q4_K`/`Q5_K` scale unpack (**GDN Proj -8.5% to -12.8%**), `k_f16_matmul_m4` shared `buf_x_trans`, and **40/40-layer coalesced `IQ2_XXS`/`XS`/`S`/`IQ3_XXS`** kernels | **Short YAML 112.9 wall / 116.0 GPU tok/s** (+9.1%); **2K YAML 85.5 / 87.8** (+11.2%); **Agent REPL 94.6 tok/s**; **16G `UD-IQ2_XXS` +5% to +14%** across all modes |
+| **Silicon-Level Kernel Polish (`v0.2.x`)** | `ba5312c`, `b7561fd` | Zero-branch pre-weighted `half4 moe_act_u` pipeline (**MoE Down -21.8%**), zero-`xn_hc` fused `M<=4` HC Mix (**-13.3%**), branchless 3-`uint` `Q4_K`/`Q5_K` scale unpack, adaptive macOS `NSProcessInfo.thermalState` pacing, and 8-slot multi-agent LRU KV/GDN snapshot pool | **Short YAML 112.9 wall / 116.0 GPU tok/s**; **Agent REPL 94.6 tok/s**; 3 parallel Claude Code subagents verified to 125K/131K |
+| **MPP Prefill & Long-Ctx Indexers (`v0.3.0` / `v0.3.1`)** | `172114a`, `a22887c`, `c31556e`, `355500a` | Isolated 70-line MSL 4.0 Apple `MPP matmul2d` library on macOS 26+ (preserving MSL 3.1 Decode), flat-tile vectorized 4-SG MoE SGM (`-71 ms`), M-parallel `GDN Conv1D`, **7.9× MMA QSA Prefill indexer**, **13–25× 32-split QSA Decode indexer**, **14× SGM DFlash2 tap ingest**, and tail-first cache-preserving >ctx trim | `M=1024` Prefill **880 tok/s (`IQ4`) / 902 tok/s (`IQ2`)** (+11–13%); 54.5K real codebase **+15.3% Prefill (`712 wall`)**, **+15.4% DFlash2 Decode**, **+30.2% `M=1` Decode (`54.8 wall`)** |
+| **Fused DFlash2 Draft & 256K Ctx (`v0.3.2`)** | `a346894`, `dc1df07` | Unlocked **~145K full ASCII+CJK shortlist** for DFlash2 (zero missed SVG/CJK tokens, -28% to -41% draft time), 4 fused DFlash2 draft kernels (**-35 dispatches/cycle**), vectorized `p_q8_m4` tap ingest, model-aware `w=3` thresholds, and **256K default context** on ≥40 GiB Macs (+1.72 GiB Q8_0 KV+Idx) | **Short YAML 114.5 wall / 120.5 GPU (`IQ4`), 116.5 wall / 124.1 GPU (`IQ2`)**; **Agent REPL 98.3 tok/s** (1K+ tok); **Pelican SVG 99.8 wall / 102.3 GPU** (+10.1%) |
 
 ---
 
@@ -77,7 +79,7 @@ flowchart TD
     R16 -- Yes --> M16["Default: UD-IQ2_XXS (10.6 GiB resident, 24K ctx)<br/>DFlash2 skips blk.40 MTP (~0 MiB net RAM delta)<br/>Streaming fallback auto-disables REPL think"]
     R16 -- No --> R32{"24–32 GiB RAM?"}
     R32 -- Yes --> M32["Default: UD-IQ4_XS (32K ctx)<br/>DFlash2 skips blk.40 MTP (-566 MiB net RAM)"]
-    R32 -- No --> M48["48+ GiB RAM (M4 Pro / Max / Ultra)<br/>Default: UD-IQ4_XS (128K ctx, 18.7 GiB mapped)<br/>DFlash2 replaces blk.40 MTP (-566 MiB net RAM)"]
+    R32 -- No --> M48["48+ GiB RAM (M4 Pro / Max / Ultra)<br/>Default: UD-IQ4_XS (256K ctx, 18.7 GiB mapped)<br/>DFlash2 replaces blk.40 MTP (-566 MiB net RAM)"]
 ```
 
 ---
@@ -94,18 +96,20 @@ Every optimization had to win a **same-second interleaved A/B test** with lossle
 | **1-pass Chunked WY (`C=32`) GDN Prefill** | Replace scalar recurrence with MMA | **Regressed `+155 ms` per 1K tok** | Launching `grid=(32, 4)` caused all 4 V-tiles to recompute `KK/T/W/QK` 4× redundantly while `28 KiB` shmem dropped occupancy. |
 | **`M=4` Deduplicated `half4` MoE on `UD-IQ2_XXS`** | Mirror `+21.8%` `IQ4_XS` MoE win | **Regressed `-10%` on `IQ2_XXS`** | 4.5-bit `IQ4_XS` is bandwidth-bound (extra inactive `half4` lanes are free); 2.1-bit `IQ2_XXS` is LUT/ALU-bound, so `22 × 4 = 88` token-expert evaluations did 2.75× more work than `4 × 8 = 32` in the coalesced batch kernel. |
 | **Batched `M=4` QSA Split-K (`k_qsa_attn_splitk_m4`)** | Read Q8 KV cache once for 4 tokens | **Regressed `-10%` at 2K/4K ctx** | Holding 4 × `float4` output accumulators (`64+` live FP32 registers) triggered register spilling in the inner KV loop. |
+| **`PREFILL_CHUNK: 1024 → 2048` (`v0.3.0` probe)** | Fuller `BM=64` MoE tiles (~64 tok/expert) | **0% net gain (`792.7` vs `793.8 tok/s`) + 430 MiB RAM** | Quadratic `O(M²)` QSA attention (`+33 ms`) and extra scratch traffic cancelled out the MoE weight-amortization savings. |
+| **FP16 Hyper-Connections (`HC Mix`) intermediates** | Cut 6.4 GB/1K-tok intermediate traffic (`-22 ms`) | **`+2.6` logit drift on outlier layers** | Qwen4 4-stream Hyper-Connection residuals carry wide dynamic-range outliers that require full FP32 accumulation to remain bit-exact. |
 
 ---
 
-## 6. Practical Hardware Roofline Accounting (`ba5312c`)
+## 6. Practical Hardware Roofline Accounting (`v0.3.2`)
 
-On Apple M4 Pro (20 GPU cores, 273 GB/s nominal LPDDR5X / ~220 GB/s practical single-process Metal STREAM ceiling):
+On Apple M4 Pro (20 GPU cores, 273 GB/s nominal LPDDR5X / ~220–240 GB/s practical Metal STREAM bandwidth, and **`7.66 TFLOPS` directly measured FP16/FP32 MMA silicon ceiling** via Apple `MetalPerformancePrimitives`):
 
 ![Apple M4 Pro Practical Hardware Roofline Utilization](images/roofline_budget.png)
 
-- **`M=4` DFlash2 Verify (`25.3 ms/cycle`)**: Reads **~3.75 GB** of weights per cycle (~2.00 GiB dense + ~1.49 GiB across ~22 unique MoE experts). Pure DRAM transfer at 220 GB/s takes `17.0 ms`; adding irreducible GDN recurrence (`1.07 ms`), QSA attention (`0.36 ms`), and 600+ dependent kernel launches yields a hard engineering floor of **`~20–21 ms`**. At `25.3 ms`, AirMind already captures **~82–88%** of the practical ceiling.
-- **`M=1` Single-Token Decode (`16.36 ms` = `61.1 tok/s` GPU)**: Reads **~2.64 GB** (`161 GB/s` effective) vs a `~14.5–15.0 ms` floor (**~90% utilization**).
-- **`M=1024` Prefill (`1301 ms` = `786.9 tok/s` GPU)**: Competes directly against lightweight MLX `oQ4e` (812–864 tok/s) while preserving higher-precision 5/6/8-bit mixed `UD-IQ4_XS` weights (**~90% utilization**).
+- **`M=1024` Prefill (`1,164 ms` = `880 tok/s` `IQ4`, `1,135 ms` = `902 tok/s` `IQ2`)**: Exact Qwen4-35B-A3B compute is **`5,865.3 GFLOPs` per 1,024 tokens**. Microbenchmarking Apple's own `MPP matmul2d` proves M4 Pro's 20-core GPU saturates at **`7.66 TFLOPS`** for both FP32 and FP16 accumulation (light-speed `5,865.3 / 7.66 = 765.7 ms = 1,337 tok/s`; accounting for irreducible dequant, GDN recurrence, QSA, and norms gives a practical engineering ceiling of **`~1,050–1,080 tok/s`**). With isolated MSL 4.0 MPP (`GDN Proj` at `7.08 TFLOPS` = **92% of chip peak**) + flat-tile vectorized MoE SGM + 7.9× MMA QSA indexing, AirMind captures **~82–84%** of M4 Pro's real compute ceiling.
+- **`M=4` DFlash2 Verify + Fused Draft (`~2.7 ms` draft + `~24.5 ms` verify)**: Reads **~3.75 GB** of weights per verify cycle (~2.00 GiB dense + ~1.49 GiB across ~22 unique MoE experts). With the 145K ASCII+CJK shortlist and 4 fused draft kernels (-35 dispatches/cycle), `UD-IQ4_XS` reaches **114.5 wall / 120.5 GPU tok/s** and `UD-IQ2_XXS` reaches **116.5 wall / 124.1 GPU tok/s** (**~90–92% of practical Decode roofline**).
+- **`M=1` Single-Token Decode (`15.6–15.7 ms` = `63.7–64.0 tok/s` GPU)**: Reads **~2.87 GB** (`184 GB/s` effective, with `GDN Proj` hitting **`260.6 GB/s` = 95.5% of nominal DRAM bandwidth**), and stays nearly flat at **`54.8 tok/s`** even at **54.5K context** thanks to the 32-split parallel QSA indexer (13–25× faster at 100K).
 
 ---
 

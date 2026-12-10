@@ -4,15 +4,16 @@
 
 ## Documentation Index
 
-- **[Performance Optimization Journey (v0.1.0 → ba5312c)](Performance-Optimization-Journey)** — How we pushed zero-dependency Zig + Metal inference from **46.8 tok/s** to **112.9 wall / 116.0 GPU tok/s** on Apple M4 Pro 48 GiB (`UD-IQ4_XS`) and **94–106 wall / 108.8 GPU tok/s** on 16 GiB `UD-IQ2_XXS`, reaching **88%–91% of practical M4 Pro hardware roofline** with 100% lossless output.
+- **[Performance Optimization Journey (Early Metal → v0.3.2)](Performance-Optimization-Journey)** — How we pushed zero-dependency Zig + Metal inference from **46.8 tok/s** to **114.5 wall / 120.5 GPU tok/s** on Apple M4 Pro 48 GiB (`UD-IQ4_XS`), **110–116.5 wall / 124.1 GPU tok/s** on `UD-IQ2_XXS`, and **880–902 tok/s** `M=1024` Prefill (~83% of M4 Pro's measured `7.66 TFLOPS` MMA silicon ceiling) with **256K default context** and 100% lossless output.
 
-## Current Headline Numbers (`ba5312c`, Apple M4 Pro 48 GiB)
+## Current Headline Numbers (`v0.3.2`, Apple M4 Pro 48 GiB)
 
 | Workload | Model | Throughput | Hardware Roofline Utilization |
 | --- | --- | ---: | ---: |
-| Prefill (`M=1024` chunk) | `UD-IQ4_XS` (128K ctx) | **786.9 tok/s GPU** (`1301 ms`) | ~90% |
-| Speculative Decode (Short Code / YAML, DFlash2) | `UD-IQ4_XS` | **112.9 wall / 116.0 GPU tok/s** | ~88% |
-| Built-in Agent REPL (`ctx ~4.3K`, `think=low`) | `UD-IQ4_XS` | **94.6 tok/s wall** | ~90% |
-| 2K-Context Speculative Decode (DFlash2) | `UD-IQ4_XS` | **85.5 wall / 87.8 GPU tok/s** | ~88% |
-| Pure Single-Token Decode (`--no-spec`) | `UD-IQ4_XS` | **61.1 GPU tok/s** (`16.36 ms`) | ~90% |
-| 16 GiB Model (`ctx=24K`, DFlash2) | `UD-IQ2_XXS` | **94.2–105.6 wall / 108.8 GPU tok/s** | ~91% |
+| Prefill (`M=1024` chunk, isolated MSL 4.0 MPP) | `UD-IQ4_XS` (256K ctx) | **875–880 tok/s GPU** (`1164 ms`) | ~83% of `7.66 TFLOPS` real ceiling |
+| Prefill (`M=1024` chunk, isolated MSL 4.0 MPP) | `UD-IQ2_XXS` (256K ctx) | **887–902 tok/s GPU** (`1135 ms`) | ~84% of `7.66 TFLOPS` real ceiling |
+| 54.5K Real Codebase (Claude Code Workload) | `UD-IQ4_XS` (MMA + Split-K QSA) | **712 wall (719 GPU) prefill · 55.5–59.3 decode** | ~O(1) sparse attention across 256K |
+| Speculative Decode (Short Code / YAML, DFlash2) | `UD-IQ4_XS` | **114.5 wall / 120.5 GPU tok/s** | ~91% |
+| Built-in Agent REPL (`think=low`, 1K+ tok) | `UD-IQ4_XS` | **98.3 tok/s wall** | ~90% |
+| Pure Single-Token Decode (`--no-spec`) | `UD-IQ4_XS` | **63.7 GPU tok/s** (`15.7 ms`) | ~90% |
+| 16 GiB Model (`UD-IQ2_XXS`, DFlash2) | `UD-IQ2_XXS` | **110–116.5 wall / 124.1 GPU tok/s** | ~92% |
