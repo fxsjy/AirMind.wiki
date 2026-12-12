@@ -1,6 +1,8 @@
 # AirMind Performance Optimization Journey (Early Metal → `v0.3.2`)
 
-Over a focused sprint of low-level Apple Metal kernel engineering, speculative decoding research, and interleaved A/B silicon profiling on **Apple M4 Pro (48 GiB, 20-core GPU, 273 GB/s nominal / ~220–240 GB/s practical Metal STREAM bandwidth, 7.66 TFLOPS measured MMA ceiling)**, AirMind's **Qwen4-35B-A3B** throughput climbed to **114.5 wall / 120.5 GPU tok/s** (**2.45× speedup**) on 4-bit `UD-IQ4_XS`, **110–116.5 wall / 124.1 GPU tok/s** on `UD-IQ2_XXS`, and **880–902 tok/s** `M=1024` Prefill (~83% of real M4 Pro compute roofline) — all with **zero external dependencies**, **100% lossless numerical accuracy** (`--temp 0` bit-exact verified), and **256K default context** on 48 GiB+ Macs.
+> **Archive:** These IQ4/IQ2 results describe v0.3.2 and earlier. The roofline estimates and output checks apply only to the workloads tested then. See [v0.4.1 on GSQ](Metal-Performance-041) for the new suite and known output differences.
+
+Over a focused sprint of low-level Apple Metal kernel engineering, speculative decoding research, and interleaved A/B silicon profiling on **Apple M4 Pro (48 GiB, 20-core GPU, 273 GB/s nominal / ~220–240 GB/s practical Metal STREAM bandwidth, 7.66 TFLOPS measured MMA ceiling)**, AirMind's **Qwen4-35B-A3B** throughput climbed to **114.5 wall / 120.5 GPU tok/s** (**2.45× speedup**) on 4-bit `UD-IQ4_XS`, **110–116.5 wall / 124.1 GPU tok/s** on `UD-IQ2_XXS`, and **880–902 tok/s** `M=1024` Prefill (~83% of real M4 Pro compute roofline) — all with **zero external dependencies**, matching greedy output in the reported checks, and **256K default context** on 48 GiB+ Macs.
 
 ![AirMind Decode Throughput Progression](images/decode_progression.png)
 
